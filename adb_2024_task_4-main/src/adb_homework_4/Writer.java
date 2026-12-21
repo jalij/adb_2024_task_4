@@ -34,6 +34,7 @@ public class Writer extends Transaction {
 	private void getTuplesForUpdate() {
 		for (int q = 0; q < ids_to_update.length; q++) {
 			int id;
+
 			do {
 				id = table.rand.nextInt(table.numTuples);
 			} while (contains(id, q));
@@ -55,62 +56,75 @@ public class Writer extends Transaction {
 	public void run() {
 		long writerStart = System.currentTimeMillis();
 		boolean committed = false;
-		int attempt = 0;
 
 		try {
-			// Task 4 retries deadlock victims until they commit.
-			// Other tasks retain the original three-attempt limit.
-			int maximumAttempts = LockingTable.deadlockDetection
-					? Integer.MAX_VALUE
-					: MAX_TRANSACTION_ATTEMPTS;
-
-			while (!committed && attempt < maximumAttempts) {
-				attempt++;
+			for (int attempt = 1;
+				 attempt <= MAX_TRANSACTION_ATTEMPTS;
+				 attempt++) {
 
 				resetAttemptState();
-				begin_of_transaction();
 
-				System.out.println(
-						"Task " + task + " starting transaction attempt "
-								+ attempt
-								+ (LockingTable.deadlockDetection
-								? " (Task 4 retry mode)"
-								: "/" + maximumAttempts));
-
-				boolean completed = executeTransaction();
-
-				if (completed && !isAbortRequested() && !isRolledBack()) {
-					comitted.set(true);
-					committed = true;
-					releaseAllLocks();
-
-					System.out.println(
-							"Task " + task + " committed on attempt " + attempt);
+				// Never execute an attempt unless it started successfully.
+				if (!begin_of_transaction()) {
+					System.err.println(
+							"Task " + task
+									+ " could not start attempt " + attempt
+									+ " because locks are still held."
+					);
 					break;
 				}
 
-				if (!isRolledBack()) {
-					rollback();
+				System.out.println(
+						"Task " + task + " starting transaction attempt "
+								+ attempt + "/" + MAX_TRANSACTION_ATTEMPTS
+				);
+
+				boolean completed = executeTransaction();
+
+				// Commit and abort are arbitrated atomically by Transaction.
+				if (completed && tryCommit()) {
+					comitted.set(true);
+					committed = true;
+
+					releaseAllLocks();
+
+					System.out.println(
+							"Task " + task
+									+ " committed on attempt " + attempt
+					);
+					break;
 				}
 
-				if (!committed && LockingTable.deadlockDetection) {
-					try {
-						// Small randomized delay reduces repeated collisions.
-						Thread.sleep(10L + (task * 7L) % 31L);
-					} catch (InterruptedException e) {
-						Thread.currentThread().interrupt();
-						break;
-					}
+				// An incomplete or aborted attempt must be rolled back.
+				boolean rollbackSuccessful = rollback();
+
+				if (!rollbackSuccessful) {
+					System.err.println(
+							"Task " + task
+									+ " rollback failed. Retrying is unsafe."
+					);
+					break;
+				}
+
+				if (attempt < MAX_TRANSACTION_ATTEMPTS) {
+					System.out.println(
+							"Task " + task
+									+ " will retry after verified rollback."
+					);
 				}
 			}
 
 			if (!committed) {
 				System.out.println(
-						"Task " + task + " could not commit after "
-								+ attempt + " attempts.");
+						"Task " + task
+								+ " could not commit after "
+								+ MAX_TRANSACTION_ATTEMPTS
+								+ " attempts."
+				);
 			}
 
 		} finally {
+			// Remove this transaction from any waiting-for graph entries.
 			table.transactionFinished(this);
 
 			long elapsed = System.currentTimeMillis() - writerStart;
@@ -125,7 +139,8 @@ public class Writer extends Transaction {
 							: " (aborted after retries)")
 							+ (LockingTable.atomicLockAcquisition
 							? " [atomic attempts=" + atomicAttempts + "]"
-							: ""));
+							: "")
+			);
 		}
 	}
 
@@ -138,13 +153,16 @@ public class Writer extends Transaction {
 	}
 
 	private boolean executeTransaction() {
+
 		if (table.isolationLevel == LockingTable.USE_TABLE_LOCKS) {
 			table.getTableLock();
+
 			try {
 				updateWithoutRowLocks();
 			} finally {
 				table.releaseTableLock();
 			}
+
 			return !isAbortRequested();
 		}
 
@@ -152,6 +170,7 @@ public class Writer extends Transaction {
 			if (LockingTable.atomicLockAcquisition) {
 				return updateAtomic();
 			}
+
 			return updateRepeatableRead();
 		}
 
@@ -165,10 +184,15 @@ public class Writer extends Transaction {
 		}
 
 		System.err.println(
-				"ISOLATION_LEVEL=" + table.isolationLevel + " unsupported.");
+				"ISOLATION_LEVEL=" + table.isolationLevel + " unsupported."
+		);
+
 		return false;
 	}
 
+	/**
+	 * Task 3: acquire every write lock before changing any tuple.
+	 */
 	private boolean updateAtomic() {
 		long waitMillis = LockingTable.INITIAL_WAIT_MILLIS;
 
@@ -188,10 +212,13 @@ public class Writer extends Transaction {
 				System.out.println(
 						"Task " + task + " acquired all "
 								+ ids_to_update.length
-								+ " locks after " + atomicAttempts + " attempt(s).");
+								+ " locks after " + atomicAttempts
+								+ " attempt(s)."
+				);
 				break;
 			}
 
+			// Do not retain a partial set of locks while waiting.
 			releaseAllWriteLocks();
 
 			if (isAbortRequested()) {
@@ -206,10 +233,12 @@ public class Writer extends Transaction {
 				return false;
 			}
 
-			if ("backoff".equalsIgnoreCase(LockingTable.waitingStrategy)) {
+			if ("backoff".equalsIgnoreCase(
+					LockingTable.waitingStrategy)) {
 				waitMillis = Math.min(
 						LockingTable.MAX_WAIT_MILLIS,
-						waitMillis * 2);
+						waitMillis * 2
+				);
 			} else {
 				waitMillis = LockingTable.INITIAL_WAIT_MILLIS;
 			}
@@ -219,7 +248,11 @@ public class Writer extends Transaction {
 			return false;
 		}
 
-		for (int position = 0; position < ids_to_update.length; position++) {
+		// All locks are held before the first tuple is modified.
+		for (int position = 0;
+			 position < ids_to_update.length;
+			 position++) {
+
 			if (isAbortRequested()) {
 				return false;
 			}
@@ -235,12 +268,16 @@ public class Writer extends Transaction {
 	}
 
 	private boolean updateRepeatableRead() {
-		for (int position = 0; position < ids_to_update.length; position++) {
+		for (int position = 0;
+			 position < ids_to_update.length;
+			 position++) {
+
 			if (isAbortRequested()) {
 				return false;
 			}
 
 			int tid = ids_to_update[position];
+
 			table.getWriteLock(tid, this);
 
 			if (isAbortRequested() || !holdsWriteLock(tid)) {
@@ -248,6 +285,7 @@ public class Writer extends Transaction {
 			}
 
 			double newValue = table.rand.nextDouble() * table.maxValue;
+
 			beforeImages[position] = table.update(tid, task, newValue);
 			modified[position] = true;
 		}
@@ -255,13 +293,21 @@ public class Writer extends Transaction {
 		return !isAbortRequested();
 	}
 
+	/**
+	 * Retain write locks until commit so rollback can safely restore
+	 * every tuple modified by this transaction.
+	 */
 	private boolean updateReadCommitted() {
-		for (int position = 0; position < ids_to_update.length; position++) {
+		for (int position = 0;
+			 position < ids_to_update.length;
+			 position++) {
+
 			if (isAbortRequested()) {
 				return false;
 			}
 
 			int tid = ids_to_update[position];
+
 			table.getWriteLock(tid, this);
 
 			if (isAbortRequested() || !holdsWriteLock(tid)) {
@@ -269,6 +315,7 @@ public class Writer extends Transaction {
 			}
 
 			double newValue = table.rand.nextDouble() * table.maxValue;
+
 			beforeImages[position] = table.update(tid, task, newValue);
 			modified[position] = true;
 		}
@@ -277,7 +324,10 @@ public class Writer extends Transaction {
 	}
 
 	private void updateWithoutRowLocks() {
-		for (int position = 0; position < ids_to_update.length; position++) {
+		for (int position = 0;
+			 position < ids_to_update.length;
+			 position++) {
+
 			if (isAbortRequested()) {
 				return;
 			}
@@ -306,6 +356,7 @@ public class Writer extends Transaction {
 
 	@Override
 	public synchronized boolean rollback() {
+
 		if (isRolledBack()) {
 			return true;
 		}
@@ -314,6 +365,7 @@ public class Writer extends Transaction {
 		int restored = 0;
 		int modifiedCount = 0;
 
+		// Restore in reverse modification order, while locks are held.
 		for (int position = ids_to_update.length - 1;
 			 position >= 0;
 			 position--) {
@@ -323,6 +375,7 @@ public class Writer extends Transaction {
 			}
 
 			modifiedCount++;
+
 			int tid = ids_to_update[position];
 
 			if (!holdsWriteLock(tid)) {
@@ -332,19 +385,23 @@ public class Writer extends Transaction {
 
 			table.restoreOldTupleValues(beforeImages[position], tid);
 
-			if (Arrays.equals(table.getTuple(tid), beforeImages[position])) {
+			if (Arrays.equals(
+					table.getTuple(tid),
+					beforeImages[position])) {
 				restored++;
 			} else {
 				allRestored = false;
 			}
 		}
 
+		// Release locks only after restoration is complete.
 		releaseAllLocks();
 
 		comitted.set(false);
 		isRolledBack.set(true);
 
 		boolean noLocksRemain = !hasLocks();
+
 		boolean success = allRestored
 				&& noLocksRemain
 				&& restored == modifiedCount;
@@ -357,7 +414,8 @@ public class Writer extends Transaction {
 						+ "restored " + restored
 						+ " of " + modifiedCount
 						+ " modified tuples; all locks released="
-						+ noLocksRemain + ".");
+						+ noLocksRemain + "."
+		);
 
 		return success;
 	}

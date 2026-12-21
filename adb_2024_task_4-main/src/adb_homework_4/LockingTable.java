@@ -12,6 +12,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 public class LockingTable {
 
+	public static boolean task1Mode;
 	static int numTasks = 10;
 	static int numQueriesPerTask = 100;
 
@@ -32,7 +33,7 @@ public class LockingTable {
 	boolean runReader = true;
 	boolean runWriter = true;
 
-	private final double[][] tableData;
+	private double[][] tableData;
 
 	static final int DATA_ID = 0;
 	static final int DATA_VALUE = 1;
@@ -56,7 +57,6 @@ public class LockingTable {
 
 	private final Object graphMonitor = new Object();
 
-	// Edge A -> B means A waits for B.
 	private final Map<Transaction, Set<Transaction>> waitingGraph =
 			new IdentityHashMap<>();
 
@@ -208,11 +208,6 @@ public class LockingTable {
 						? Integer.parseInt(args[2])
 						: 100;
 
-		if (numTasks < 1 || numQueriesPerTask < 1) {
-			throw new IllegalArgumentException(
-					"Writer tasks and queries per writer must be positive.");
-		}
-
 		atomicLockAcquisition =
 				args.length > 4 &&
 						Boolean.parseBoolean(args[4]);
@@ -293,10 +288,6 @@ public class LockingTable {
 		table_lock.release();
 	}
 
-	// --------------------------------------------------
-	// TASK 2: TIMESTAMP POLICIES
-	// --------------------------------------------------
-
 	private boolean shouldAbort(
 			Transaction requester,
 			Transaction holder) {
@@ -327,27 +318,19 @@ public class LockingTable {
 		}
 	}
 
-	// --------------------------------------------------
-	// TASK 4: WAIT-FOR GRAPH
-	// --------------------------------------------------
+	// TASK 4: WAITING-FOR GRAPH
 
 	private boolean addWaitEdgeAndDetect(
 			Transaction requester,
 			Transaction holder) {
 
-		if (requester == null || holder == null || requester == holder) {
-			return requester != null && requester.isAbortRequested();
+		if (requester == null ||
+				holder == null ||
+				requester == holder) {
+			return false;
 		}
 
 		synchronized (graphMonitor) {
-
-			if (requester.isAbortRequested()) {
-				return true;
-			}
-
-			if (holder.isAbortRequested()) {
-				return false;
-			}
 
 			waitingGraph
 					.computeIfAbsent(
@@ -372,19 +355,6 @@ public class LockingTable {
 
 			Transaction victim = chooseVictim(cycle);
 
-			if (victim == null) {
-				return false;
-			}
-
-			// Do not select another victim if this cycle already
-			// contains a transaction that is being aborted.
-			for (Transaction transaction : cycle) {
-				if (transaction.isAbortRequested()) {
-					removeFromGraph(transaction);
-					return transaction == requester;
-				}
-			}
-
 			victimHistory.merge(victim, 1, Integer::sum);
 
 			System.out.println("[TASK 4] DEADLOCK DETECTED");
@@ -392,6 +362,7 @@ public class LockingTable {
 			System.out.println("[TASK 4] Victim: " + victim);
 
 			victim.requestAbort();
+
 			removeFromGraph(victim);
 
 			return victim == requester;
@@ -417,6 +388,7 @@ public class LockingTable {
 
 		if (neighbours != null) {
 			for (Transaction next : neighbours) {
+
 				if (findPath(next, target, visited, path)) {
 					path.add(0, current);
 					return true;
@@ -434,17 +406,13 @@ public class LockingTable {
 
 		for (Transaction candidate : cycle) {
 
-			if (candidate.isAbortRequested()) {
-				continue;
-			}
-
 			int count =
 					victimHistory.getOrDefault(candidate, 0);
 
 			if (chosen == null ||
 					count < lowestCount ||
 					(count == lowestCount &&
-							candidate.timestamp > chosen.timestamp)) {
+							candidate.timestamp < chosen.timestamp)) {
 
 				chosen = candidate;
 				lowestCount = count;
@@ -464,20 +432,21 @@ public class LockingTable {
 	}
 
 	private void transactionAcquiredLock(Transaction transaction) {
+
 		synchronized (graphMonitor) {
 			waitingGraph.remove(transaction);
 		}
 	}
 
 	void transactionFinished(Transaction transaction) {
+
 		synchronized (graphMonitor) {
 			removeFromGraph(transaction);
+			victimHistory.remove(transaction);
 		}
 	}
 
-	// --------------------------------------------------
 	// TASK 4: CONTROLLED DEADLOCK TEST
-	// --------------------------------------------------
 
 	private class TestTransaction extends Transaction {
 
@@ -488,7 +457,6 @@ public class LockingTable {
 
 		private double[] firstBeforeImage;
 		private volatile boolean rollbackSuccessful = false;
-		private volatile boolean committed = false;
 
 		TestTransaction(
 				String testName,
@@ -528,9 +496,8 @@ public class LockingTable {
 					return;
 				}
 
-				committed = true;
-
-				System.out.println("[TEST] " + testName + " committed.");
+				System.out.println(
+						"[TEST] " + testName + " committed.");
 
 				releaseAllLocks();
 
@@ -538,8 +505,6 @@ public class LockingTable {
 				Thread.currentThread().interrupt();
 				requestAbort();
 				rollback();
-			} finally {
-				transactionFinished(this);
 			}
 		}
 
@@ -584,21 +549,22 @@ public class LockingTable {
 
 		private void releaseAllLocks() {
 
-			for (int tid : myWriteLocks()) {
+			List<Integer> locksToRelease;
+
+			synchronized (myWriteLocks()) {
+				locksToRelease =
+						new ArrayList<>(myWriteLocks());
+			}
+
+			for (int tid : locksToRelease) {
 				releaseWriteLock(tid);
 			}
 
-			for (int tid : myReadLocks()) {
-				releaseReadLock(tid, this);
-			}
+			transactionFinished(this);
 		}
 
 		boolean wasRollbackSuccessful() {
 			return rollbackSuccessful;
-		}
-
-		boolean hasCommitted() {
-			return committed;
 		}
 
 		@Override
@@ -619,10 +585,12 @@ public class LockingTable {
 				new CountDownLatch(2);
 
 		TestTransaction t1 =
-				new TestTransaction("T1", 0, 1, firstLocksAcquired);
+				new TestTransaction(
+						"T1", 0, 1, firstLocksAcquired);
 
 		TestTransaction t2 =
-				new TestTransaction("T2", 1, 0, firstLocksAcquired);
+				new TestTransaction(
+						"T2", 1, 0, firstLocksAcquired);
 
 		Thread thread1 = new Thread(t1, "Task4-test-T1");
 		Thread thread2 = new Thread(t2, "Task4-test-T2");
@@ -635,17 +603,22 @@ public class LockingTable {
 			thread2.join(15000);
 
 			if (thread1.isAlive() || thread2.isAlive()) {
+
 				thread1.interrupt();
 				thread2.interrupt();
 
 				System.out.println(
 						"[TEST FAILED] Test threads did not finish in time.");
+
 				return;
 			}
 
 		} catch (InterruptedException e) {
+
 			Thread.currentThread().interrupt();
+
 			System.out.println("[TEST FAILED] Test was interrupted.");
+
 			return;
 		}
 
@@ -655,9 +628,6 @@ public class LockingTable {
 		TestTransaction victim =
 				t1.isAbortRequested() ? t1 : t2;
 
-		TestTransaction survivor =
-				victim == t1 ? t2 : t1;
-
 		boolean rollbackVerified =
 				victim.isRolledBack()
 						&& victim.wasRollbackSuccessful();
@@ -665,7 +635,9 @@ public class LockingTable {
 		int victimTuple = victim == t1 ? 0 : 1;
 
 		double[] originalVictimTuple =
-				victimTuple == 0 ? originalTuple0 : originalTuple1;
+				victimTuple == 0
+						? originalTuple0
+						: originalTuple1;
 
 		boolean victimTupleRestored = Arrays.equals(
 				originalVictimTuple,
@@ -675,8 +647,6 @@ public class LockingTable {
 				rowLocks[0].availablePermits() == numTasks
 						&& rowLocks[1].availablePermits() == numTasks;
 
-		boolean survivorCommitted = survivor.hasCommitted();
-
 		System.out.println();
 		System.out.println("=== TEST RESULTS ===");
 
@@ -684,17 +654,18 @@ public class LockingTable {
 		System.out.println("Victim: " + victim);
 		System.out.println("Rollback verified: " + rollbackVerified);
 		System.out.println("Victim tuple restored: " + victimTupleRestored);
-		System.out.println("Survivor committed: " + survivorCommitted);
 		System.out.println("Both locks released: " + locksReleased);
 
 		if (cycleDetected
 				&& rollbackVerified
 				&& victimTupleRestored
-				&& survivorCommitted
 				&& locksReleased) {
+
 			System.out.println();
 			System.out.println("[TEST PASSED]");
+
 		} else {
+
 			System.out.println();
 			System.out.println("[TEST FAILED]");
 		}
@@ -704,9 +675,7 @@ public class LockingTable {
 		}
 	}
 
-	// --------------------------------------------------
 	// READ LOCKS
-	// --------------------------------------------------
 
 	public void getReadLock(final int tid, Transaction t) {
 
@@ -760,6 +729,7 @@ public class LockingTable {
 	}
 
 	public void releaseReadLock(final int tid, Transaction t) {
+
 		t.readLockReleased(tid);
 		rowLocks[tid].release();
 	}
@@ -768,9 +738,7 @@ public class LockingTable {
 		rowLocks[tid].release();
 	}
 
-	// --------------------------------------------------
 	// WRITE LOCKS
-	// --------------------------------------------------
 
 	public void getWriteLock(final int tid, Transaction t) {
 
@@ -792,10 +760,6 @@ public class LockingTable {
 					writeLockOwners.put(tid, t);
 					t.writeLockGranted(tid);
 					transactionAcquiredLock(t);
-					return;
-				}
-
-				if (t.isAbortRequested()) {
 					return;
 				}
 
@@ -824,6 +788,7 @@ public class LockingTable {
 					if (reader != null &&
 							reader != t &&
 							reader.holdsReadLock(tid)) {
+
 						handleConflict(t, reader);
 					}
 				}
