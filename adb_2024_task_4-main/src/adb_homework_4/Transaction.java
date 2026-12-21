@@ -1,4 +1,3 @@
-
 package adb_homework_4;
 
 import java.util.ArrayList;
@@ -12,12 +11,10 @@ import java.util.concurrent.atomic.AtomicLong;
  */
 public abstract class Transaction implements Runnable {
 
-    private static final AtomicLong NEXT_TIMESTAMP =
-            new AtomicLong(0);
+    private static final AtomicLong NEXT_TIMESTAMP = new AtomicLong(0);
 
     // Smaller timestamp means an older transaction.
-    public final long timestamp =
-            NEXT_TIMESTAMP.getAndIncrement();
+    public final long timestamp = NEXT_TIMESTAMP.getAndIncrement();
 
     protected final List<Integer> myReadLocks =
             Collections.synchronizedList(new ArrayList<>());
@@ -25,14 +22,13 @@ public abstract class Transaction implements Runnable {
     protected final List<Integer> myWriteLocks =
             Collections.synchronizedList(new ArrayList<>());
 
-    protected final AtomicBoolean isRolledBack =
-            new AtomicBoolean(false);
+    protected final AtomicBoolean isRolledBack = new AtomicBoolean(false);
+    protected final AtomicBoolean abortRequested = new AtomicBoolean(false);
 
-    protected final AtomicBoolean abortRequested =
-            new AtomicBoolean(false);
-
+    /**
+     * Initialize the state for a transaction execution.
+     */
     public boolean begin_of_transaction() {
-
         synchronized (myReadLocks) {
             myReadLocks.clear();
         }
@@ -47,18 +43,27 @@ public abstract class Transaction implements Runnable {
         return true;
     }
 
+    /**
+     * Return a snapshot of the currently held read locks.
+     */
     public List<Integer> myReadLocks() {
-        return myReadLocks;
+        synchronized (myReadLocks) {
+            return new ArrayList<>(myReadLocks);
+        }
     }
 
+    /**
+     * Return a snapshot of the currently held write locks.
+     */
     public List<Integer> myWriteLocks() {
-        return myWriteLocks;
+        synchronized (myWriteLocks) {
+            return new ArrayList<>(myWriteLocks);
+        }
     }
 
     public abstract boolean rollback();
 
     public void readLockGranted(final int id) {
-
         synchronized (myReadLocks) {
             if (!myReadLocks.contains(id)) {
                 myReadLocks.add(id);
@@ -67,7 +72,6 @@ public abstract class Transaction implements Runnable {
     }
 
     public void writeLockGranted(final int id) {
-
         synchronized (myWriteLocks) {
             if (!myWriteLocks.contains(id)) {
                 myWriteLocks.add(id);
@@ -76,16 +80,38 @@ public abstract class Transaction implements Runnable {
     }
 
     public void readLockReleased(final int id) {
-
         synchronized (myReadLocks) {
             myReadLocks.remove(Integer.valueOf(id));
         }
     }
 
     public void writeLockReleased(final int id) {
-
         synchronized (myWriteLocks) {
             myWriteLocks.remove(Integer.valueOf(id));
+        }
+    }
+
+    public boolean holdsReadLock(final int id) {
+        synchronized (myReadLocks) {
+            return myReadLocks.contains(id);
+        }
+    }
+
+    public boolean holdsWriteLock(final int id) {
+        synchronized (myWriteLocks) {
+            return myWriteLocks.contains(id);
+        }
+    }
+
+    public boolean hasLocks() {
+        synchronized (myReadLocks) {
+            if (!myReadLocks.isEmpty()) {
+                return true;
+            }
+        }
+
+        synchronized (myWriteLocks) {
+            return !myWriteLocks.isEmpty();
         }
     }
 

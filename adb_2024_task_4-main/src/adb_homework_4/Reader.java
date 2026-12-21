@@ -1,4 +1,3 @@
-
 package adb_homework_4;
 
 import java.util.ArrayList;
@@ -35,124 +34,140 @@ public class Reader extends Transaction {
 		heldReadLocks.clear(id);
 	}
 
+	@Override
 	public synchronized boolean holdsReadLock(final int id) {
 		return heldReadLocks.get(id);
 	}
 
 	@Override
 	public void run() {
-
 		start = System.currentTimeMillis();
 		last_stop = start;
 
-		while (table.tasksFinished.get() != LockingTable.numTasks) {
+		try {
+			while (table.tasksFinished.get() != LockingTable.numTasks) {
 
-			if (isAbortRequested()) {
-				rollback();
-				System.out.println("Reader aborted and rolled back.");
-				break;
-			}
-
-			boolean completed = false;
-
-			if (table.isolationLevel == LockingTable.USE_TABLE_LOCKS) {
-
-				table.getTableLock();
-				try {
-					completed = read();
-				} finally {
-					table.releaseTableLock();
+				if (isAbortRequested()) {
+					rollback();
+					System.out.println("Reader aborted and rolled back.");
+					break;
 				}
 
-			} else if (table.isolationLevel == LockingTable.REPEATABLE_READ) {
+				boolean completed;
 
-				completed = read_repeatable();
+				if (table.isolationLevel == LockingTable.USE_TABLE_LOCKS) {
+					table.getTableLock();
 
-			} else if (table.isolationLevel == LockingTable.READ_COMMITED) {
+					try {
+						completed = read();
+					} finally {
+						table.releaseTableLock();
+					}
 
-				completed = read_commited();
+				} else if (table.isolationLevel == LockingTable.REPEATABLE_READ) {
+					completed = read_repeatable();
 
-			} else if (table.isolationLevel == LockingTable.READ_UN_COMMITED) {
+				} else if (table.isolationLevel == LockingTable.READ_COMMITED) {
+					completed = read_commited();
 
-				completed = read();
+				} else if (table.isolationLevel == LockingTable.READ_UN_COMMITED) {
+					completed = read();
 
+				} else {
+					System.err.println(
+							"ISOLATION_LEVEL=" + table.isolationLevel
+									+ " currently not supported."
+					);
+					break;
+				}
+
+				if (!completed || isAbortRequested()) {
+					rollback();
+					System.out.println("Reader aborted and rolled back.");
+					break;
+				}
+
+				stop = System.currentTimeMillis();
+				numExecutions++;
+
+				System.out.println(
+						"Reader finished query " + (numExecutions - 1)
+								+ " needed " + (stop - last_stop)
+								+ " avg run time is "
+								+ (stop - start) / numExecutions
+				);
+
+				last_stop = stop;
+
+				reportAnomalies();
+			}
+
+		} finally {
+			// Release anything still held, even if the reader exits
+			// because of an exception or an abort.
+			releaseAllReadLocks();
+
+			// This is the transaction's final cleanup, not a per-lock action.
+			table.transactionFinished(this);
+		}
+	}
+
+	private void reportAnomalies() {
+		if (!un_commited.isEmpty()) {
+			if (table.isolationLevel <= LockingTable.READ_UN_COMMITED) {
+				System.out.println(
+						"Found un_commited data " + un_commited.size()
+								+ " [OK for this level]"
+				);
 			} else {
 				System.err.println(
-						"ISOLATION_LEVEL=" + table.isolationLevel
-								+ " currently not supported."
+						"Found un_commited data " + un_commited.size()
 				);
-				return;
 			}
+		}
 
-			if (!completed || isAbortRequested()) {
-				rollback();
-				System.out.println("Reader aborted and rolled back.");
-				break;
-			}
-
-			stop = System.currentTimeMillis();
-			numExecutions++;
-
-			System.out.println(
-					"Reader finished query " + (numExecutions - 1)
-							+ " needed " + (stop - last_stop)
-							+ " avg run time is "
-							+ (stop - start) / numExecutions
-			);
-
-			last_stop = stop;
-
-			if (!un_commited.isEmpty()) {
-				if (table.isolationLevel <= LockingTable.READ_UN_COMMITED) {
-					System.out.println(
-							"Found un_commited data " + un_commited.size()
-									+ " [OK for this level]"
-					);
-				} else {
-					System.err.println(
-							"Found un_commited data " + un_commited.size()
-					);
-				}
-			}
-
-			if (!non_repeatable.isEmpty()) {
-				if (table.isolationLevel < LockingTable.REPEATABLE_READ) {
-					System.out.println(
-							"Found non_repeatable reads "
-									+ non_repeatable.size()
-									+ " [OK for this level]"
-					);
-				} else {
-					System.err.println(
-							"Found non_repeatable reads "
-									+ non_repeatable.size()
-					);
-				}
+		if (!non_repeatable.isEmpty()) {
+			if (table.isolationLevel < LockingTable.REPEATABLE_READ) {
+				System.out.println(
+						"Found non_repeatable reads "
+								+ non_repeatable.size()
+								+ " [OK for this level]"
+				);
+			} else {
+				System.err.println(
+						"Found non_repeatable reads "
+								+ non_repeatable.size()
+				);
 			}
 		}
 	}
 
 	boolean read_commited() {
-
 		for (int tid = 0; tid < table.numTuples; tid++) {
-
-			if (isAbortRequested()) return false;
+			if (isAbortRequested()) {
+				return false;
+			}
 
 			table.getReadLock(tid, this);
 
-			if (isAbortRequested()) return false;
+			if (isAbortRequested() || !holdsReadLock(tid)) {
+				return false;
+			}
 
 			check_query_1(tid);
 			table.releaseReadLock(tid, this);
 		}
 
 		for (int tid = 0; tid < table.numTuples; tid++) {
-
-			if (isAbortRequested()) return false;
+			if (isAbortRequested()) {
+				return false;
+			}
 
 			table.getReadLock(tid, this);
 
-			if (isAbortRequested()) return false;
+			if (isAbortRequested() || !holdsReadLock(tid)) {
+				return false;
+			}
 
 			check_query_2(tid);
 			table.releaseReadLock(tid, this);
@@ -162,21 +177,24 @@ public class Reader extends Transaction {
 	}
 
 	boolean read_repeatable() {
-
 		for (int tid = 0; tid < table.numTuples; tid++) {
-
-			if (isAbortRequested()) return false;
+			if (isAbortRequested()) {
+				return false;
+			}
 
 			table.getReadLock(tid, this);
 
-			if (isAbortRequested()) return false;
+			if (isAbortRequested() || !holdsReadLock(tid)) {
+				return false;
+			}
 
 			check_query_1(tid);
 		}
 
 		for (int tid = 0; tid < table.numTuples; tid++) {
-
-			if (isAbortRequested()) return false;
+			if (isAbortRequested()) {
+				return false;
+			}
 
 			check_query_2(tid);
 			table.releaseReadLock(tid, this);
@@ -186,7 +204,6 @@ public class Reader extends Transaction {
 	}
 
 	void check_query_1(final int tid) {
-
 		double[] tuple = table.getTuple(tid);
 
 		repeatbale_read_checking[tid] =
@@ -212,13 +229,11 @@ public class Reader extends Transaction {
 	}
 
 	private void check_query_2(final int tid) {
-
 		double[] tuple = table.getTuple(tid);
 
 		double check = tuple[LockingTable.DATA_VALUE];
 
 		if (check != repeatbale_read_checking[tid]) {
-
 			if (displayErrors) {
 				System.err.println(
 						"Found non-repeatable read at " + tid
@@ -250,29 +265,26 @@ public class Reader extends Transaction {
 	}
 
 	private boolean read() {
-
 		for (int tid = 0; tid < table.numTuples; tid++) {
-			if (isAbortRequested()) return false;
+			if (isAbortRequested()) {
+				return false;
+			}
+
 			check_query_1(tid);
 		}
 
 		for (int tid = 0; tid < table.numTuples; tid++) {
-			if (isAbortRequested()) return false;
+			if (isAbortRequested()) {
+				return false;
+			}
+
 			check_query_2(tid);
 		}
 
 		return true;
 	}
 
-	@Override
-	public boolean rollback() {
-
-		if (!myWriteLocks.isEmpty()) {
-			System.err.println(
-					"Reader should not hold write locks."
-			);
-		}
-
+	private void releaseAllReadLocks() {
 		BitSet locksToRelease;
 
 		synchronized (this) {
@@ -285,9 +297,20 @@ public class Reader extends Transaction {
 
 			table.releaseReadLock(tid, this);
 		}
+	}
+
+	@Override
+	public boolean rollback() {
+		if (!myWriteLocks().isEmpty()) {
+			System.err.println(
+					"Reader should not hold write locks."
+			);
+		}
+
+		releaseAllReadLocks();
 
 		isRolledBack.set(true);
-		return true;
+		return !hasLocks();
 	}
 
 	class UncommittedReads {
