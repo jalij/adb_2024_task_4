@@ -1,25 +1,106 @@
 # Homework 4 – implementation notes
+# Homework 4 – Implementation and Test Report
 
-## Current source fixes
+## Task 1 – Isolation Levels
 
-This version includes foundational corrections to the supplied starter project:
+The implementation supports four isolation levels:
 
-- Transaction lock bookkeeping now represents locks currently held. Reader lock releases remove their IDs from the transaction's tracking list, preventing the repeatable-read reader from accumulating millions of stale lock IDs.
-- The executor now reserves one additional worker when the reader is enabled. This prevents the reader from occupying the only worker when testing a single writer.
-- Writers retain the before-images returned by `LockingTable.update`, which is required for rollback.
-- Writer rollback releases locks in reverse acquisition order and updates the lock bookkeeping.
-- `main` accepts experiment parameters, so isolation level, writer count, query count, and reader enablement can be varied without editing source.
+- READ_UN_COMMITTED
+- READ_COMMITTED
+- REPEATABLE_READ
+- SERIAL
 
-## Run configuration
 
-`LockingTable` accepts these command-line arguments:
+The observed results included dirty and non-repeatable reads under READ_UN_COMMITTED, and non-repeatable reads under READ_COMMITTED. REPEATABLE_READ and SERIAL provided stronger protection.
 
-`isolationLevel writerTasks queriesPerWriter runReader`
+Performance results and experimental limitations are documented in the accompanying presentation.
 
-Isolation levels: `0=READ_UN_COMMITED`, `1=READ_COMMITED`, `2=REPEATABLE_READ`, `3=SERIAL`.
+**Note:** The exact minimum writer-task count without observed deadlocks has not yet been established.
 
-Example: `2 2 100 true` runs repeatable read with two writer tasks, 100 updates per writer, and the reader enabled.
+## Task 2 – Timestamp-Based Deadlock Prevention
 
-## Important scope note
+Two timestamp-based policies are implemented:
 
-The timestamp-based deadlock prevention variants (Task 2), atomic all-lock acquisition (Task 3), and wait-for-graph victim detection (Task 4) are not yet implemented in this source package. The current changes repair the starter-code foundations and make Task 1 experiments easier to run; they must not be submitted as a completed four-task solution. Benchmark values must be collected by running the program on the target machine.
+1. Older transaction priority: newer conflicting transactions are requested to abort.
+2. Younger transaction priority: older conflicting transactions are requested to abort.
+
+Transactions maintain timestamps and an abort-request flag. Writers store before-images so that rollback can restore modified tuples. Rollback also releases held locks.
+
+Rollback was tested, including verification of restored tuple values and released locks.
+
+## Task 3 – Atomic Lock Acquisition
+
+Writers can acquire all required write locks before modifying tuples.
+
+If a lock cannot be acquired, the writer releases the locks acquired during that attempt, waits, and retries.
+
+Two waiting strategies are supported:
+
+- Fixed waiting.
+- Exponential backoff.
+
+Experiments compared both strategies at different query counts. Under higher contention, exponential backoff performed better in the recorded tests.
+
+## Task 4 – Deadlock Detection and Resolution
+
+A waiting-for graph is implemented.
+
+- Nodes represent active transactions.
+- A directed edge A → B means transaction A is waiting for a lock held by transaction B.
+- Cycle detection uses depth-first search.
+- When a cycle is detected, a victim is selected.
+- The victim receives an abort request, rolls back its changes, and releases its locks.
+- Graph entries are removed when transactions acquire locks or finish.
+
+A controlled deadlock test verified cycle detection, victim selection, rollback, tuple restoration, and lock release.
+
+Victim history is used to distribute victim selection. This is a fairness heuristic and does not guarantee freedom from starvation.
+
+## Experimental Results
+
+Recorded benchmark results include:
+
+- Task 2 rollback verification.
+- Task 3 fixed-wait versus exponential-backoff comparisons.
+- Task 4 waiting-graph benchmarks.
+- A controlled Task 4 deadlock test.
+
+The measured results and their limitations are presented in the accompanying Homework 4 presentation.
+
+## Run Configuration
+
+The main program accepts:
+
+`isolationLevel writerTasks queriesPerWriter runReader atomicLockAcquisition waitingStrategy deadlockDetection`
+
+Examples:
+
+Task 2:
+`2 2 20 false false fixed`
+
+Task 3:
+`2 2 20 false true fixed`
+
+Task 3 with exponential backoff:
+`2 10 1000 false true backoff`
+
+Task 4:
+`2 10 1000 false false fixed true`
+
+Task 4 controlled deadlock test:
+`graph-test`
+
+Isolation levels:
+
+- 0 = READ_UN_COMMITTED
+- 1 = READ_COMMITTED
+- 2 = REPEATABLE_READ
+- 3 = SERIAL
+
+## Known Limitations
+
+The smallest writer-task count without observed deadlocks for Task 1 has not yet been determined experimentally.
+
+The Task 4 victim-history heuristic does not provide a formal starvation-freedom guarantee.
+
+Benchmark measurements are machine- and workload-dependent.
